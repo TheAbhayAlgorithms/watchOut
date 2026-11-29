@@ -1,5 +1,7 @@
+import { OfferType, Prisma } from '@prisma/client';
 import { getOrSetCache } from '@/lib/cache';
 import { prisma } from '@/lib/db';
+import { logger } from '@/lib/logger';
 import { getMeiliClient } from '@/lib/meili';
 import { MOVIES_INDEX, MovieSearchDocument } from '@/services/search-indexer';
 
@@ -66,6 +68,103 @@ export interface SearchMoviesResponse {
   processingTimeMs: number;
 }
 
+async function searchMoviesWithPostgres(params: SearchMoviesParams): Promise<SearchMoviesResponse> {
+  const start = Date.now();
+  const country = (params.country ?? 'IN').trim().toUpperCase();
+  const page = Math.max(1, params.page ?? 1);
+  const limit = Math.min(48, Math.max(1, params.limit ?? 24));
+  const query = (params.q ?? '').trim();
+
+  const validOfferType =
+    params.offerType && ['sub', 'free', 'rent', 'buy'].includes(params.offerType.toLowerCase())
+      ? (params.offerType.toLowerCase() as OfferType)
+      : undefined;
+
+  const where: Prisma.MovieWhereInput = {
+    ...(query
+      ? {
+          OR: [
+            { title: { contains: query, mode: 'insensitive' } },
+            { originalTitle: { contains: query, mode: 'insensitive' } },
+          ],
+        }
+      : {}),
+    ...(params.year && Number.isFinite(params.year) ? { year: params.year } : {}),
+    ...(params.genre?.trim()
+      ? { genres: { some: { genre: { slug: params.genre.trim() } } } }
+      : {}),
+    ...(params.language?.trim()
+      ? { languages: { has: params.language.trim().toLowerCase() } }
+      : {}),
+    ...(params.platformId || validOfferType
+      ? {
+          availability: {
+            some: {
+              countryCode: country,
+              ...(params.platformId ? { platformId: params.platformId } : {}),
+              ...(validOfferType ? { offerType: validOfferType } : {}),
+            },
+          },
+        }
+      : {}),
+  };
+
+  const [totalHits, movies] = await Promise.all([
+    prisma.movie.count({ where }),
+    prisma.movie.findMany({
+      where,
+      orderBy: { popularity: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+      include: {
+        genres: { include: { genre: true } },
+        availability: {
+          where: { countryCode: country },
+          include: { platform: true },
+        },
+      },
+    }),
+  ]);
+
+  const hits = movies.map((m) => {
+    const seen = new Set<number>();
+    const platforms = m.availability
+      .filter((a) => {
+        if (seen.has(a.platformId)) return false;
+        seen.add(a.platformId);
+        return true;
+      })
+      .map((a) => ({
+        id: a.platform.id,
+        name: a.platform.name,
+        slug: a.platform.slug,
+        logoPath: a.platform.logoPath,
+        offerType: a.offerType,
+      }));
+
+    return {
+      id: m.id,
+      tmdbId: m.tmdbId,
+      title: m.title,
+      slug: m.slug,
+      year: m.year,
+      runtime: m.runtime,
+      posterPath: m.posterPath,
+      voteAverage: m.voteAverage,
+      genres: m.genres.map((g) => g.genre.name),
+      platforms,
+    };
+  });
+
+  return {
+    hits,
+    totalHits,
+    page,
+    limit,
+    processingTimeMs: Date.now() - start,
+  };
+}
+
 export async function searchMovies(params: SearchMoviesParams): Promise<SearchMoviesResponse> {
   const country = (params.country ?? 'IN').trim().toUpperCase();
   const page = Math.max(1, params.page ?? 1);
@@ -73,47 +172,52 @@ export async function searchMovies(params: SearchMoviesParams): Promise<SearchMo
   const query = (params.q ?? '').trim();
   const filter = buildMeiliFilter({ ...params, country });
 
-  const meili = getMeiliClient();
-  const index = meili.index<MovieSearchDocument>(MOVIES_INDEX);
+  try {
+    const meili = getMeiliClient();
+    const index = meili.index<MovieSearchDocument>(MOVIES_INDEX);
 
-  const result = await index.search(query, {
-    filter: filter.length > 0 ? filter : undefined,
-    sort: query ? undefined : ['popularity:desc'],
-    offset: (page - 1) * limit,
-    limit,
-  });
+    const result = await index.search(query, {
+      filter: filter.length > 0 ? filter : undefined,
+      sort: query ? undefined : ['popularity:desc'],
+      offset: (page - 1) * limit,
+      limit,
+    });
 
-  const hits = result.hits.map((doc) => {
-    const rawPlatforms = doc.platformsByCountry?.[country] ?? [];
-    // Deduplicate platforms by id for card display
-    const seen = new Set<number>();
-    const platforms = rawPlatforms.filter((p) => {
-      if (seen.has(p.id)) return false;
-      seen.add(p.id);
-      return true;
+    const hits = result.hits.map((doc) => {
+      const rawPlatforms = doc.platformsByCountry?.[country] ?? [];
+      // Deduplicate platforms by id for card display
+      const seen = new Set<number>();
+      const platforms = rawPlatforms.filter((p) => {
+        if (seen.has(p.id)) return false;
+        seen.add(p.id);
+        return true;
+      });
+
+      return {
+        id: doc.id,
+        tmdbId: doc.tmdbId,
+        title: doc.title,
+        slug: doc.slug,
+        year: doc.year,
+        runtime: doc.runtime,
+        posterPath: doc.posterPath,
+        voteAverage: doc.voteAverage,
+        genres: doc.genres,
+        platforms,
+      };
     });
 
     return {
-      id: doc.id,
-      tmdbId: doc.tmdbId,
-      title: doc.title,
-      slug: doc.slug,
-      year: doc.year,
-      runtime: doc.runtime,
-      posterPath: doc.posterPath,
-      voteAverage: doc.voteAverage,
-      genres: doc.genres,
-      platforms,
+      hits,
+      totalHits: result.estimatedTotalHits ?? hits.length,
+      page,
+      limit,
+      processingTimeMs: result.processingTimeMs,
     };
-  });
-
-  return {
-    hits,
-    totalHits: result.estimatedTotalHits ?? hits.length,
-    page,
-    limit,
-    processingTimeMs: result.processingTimeMs,
-  };
+  } catch (err) {
+    logger.warn({ err }, 'Meilisearch unavailable, falling back to PostgreSQL search');
+    return searchMoviesWithPostgres(params);
+  }
 }
 
 export async function getFilterOptions(countryCode = 'IN') {
