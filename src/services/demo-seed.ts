@@ -1,3 +1,4 @@
+import { logger } from '@/lib/logger';
 import { TmdbMovieDetail, TmdbCountryWatchProviders } from '@/providers/tmdb-client';
 import { AvailabilityProvider } from '@/providers/types';
 import { normalizeTmdbWatchProviders } from '@/providers/tmdb-availability';
@@ -374,6 +375,10 @@ export async function seedDemoCatalog(): Promise<{ seeded: number }> {
     seeded++;
   }
 
-  await reindexAllMovies();
+  try {
+    await reindexAllMovies();
+  } catch (err) {
+    logger.warn({ err }, 'Skipping Meilisearch reindex (PostgreSQL search fallback will be used)');
+  }
   return { seeded };
 }
