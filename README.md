@@ -1,108 +1,81 @@
-# WhereToWatch
+# WhereToWatch (`watchOut`)
 
-A fast, dark-mode movie discovery platform where users search for any movie in the world and see which streaming platforms carry it in their country (subscription, free with ads, rent, or buy), along with key movie details.
+Movie discovery platform showing which streaming platforms carry a movie in your country via the TMDB `watch/providers` API.
 
-> **Disclaimer**: WhereToWatch does **not** host, stream, or scrape video content. All availability data is sourced via the TMDB `watch/providers` API (powered by JustWatch) and links out to official provider pages.
+> Disclaimer: WhereToWatch does not host, stream, or scrape video content. All availability data comes from official provider APIs and links out to provider pages.
 
----
+## Key Features
+
+- **Streaming Availability Search**: Instant typo-tolerant movie search powered by Meilisearch.
+- **Provider Ingestion & Workers**: Rate-limited background ingestion and sync jobs using Redis + BullMQ (`npm run worker`) and CLI (`npm run cli`).
+- **Multi-Provider Metadata**: Integrates TMDB, Watchmode, and OMDb clients (`src/providers/`).
 
 ## Tech Stack
 
-- **Frontend & API**: Next.js 15 (App Router, TypeScript, Tailwind CSS)
-- **Database**: PostgreSQL 16 + Prisma ORM
-- **Search**: Meilisearch (typo tolerance, instant results `< 200 ms`, faceted filters)
-- **Cache & Queue**: Redis 7 + BullMQ (rate-limited ingestion & daily syncs)
+- **Framework**: Next.js 15.1 (App Router), React 19, TypeScript 5.7, Tailwind CSS v4
+- **Database & Search**: PostgreSQL 16, Prisma 6, Meilisearch
+- **Cache & Queue**: Redis 7 (`ioredis`), BullMQ
+- **Testing & Quality**: Vitest, ESLint, Prettier
 
----
+## Prerequisites
 
-## Local Development Setup
+- Node.js 20+ and npm
+- Docker (for PostgreSQL, Redis, and Meilisearch via `docker-compose.yml`)
 
-### 1. Configure Environment Variables
-
-Copy `.env.example` to `.env` and add your TMDB API credentials:
+## Installation & Running
 
 ```bash
+git clone https://github.com/TheAbhayAlgorithms/watchOut.git
+cd watchOut
 cp .env.example .env
-```
-
-Required in `.env`:
-- `TMDB_API_KEY` or `TMDB_READ_ACCESS_TOKEN` (from [TMDB Developer Settings](https://developer.themoviedb.org/))
-- `OMDB_API_KEY` *(optional, for IMDb & Rotten Tomatoes scores)*
-
-### 2. Start Infrastructure (Postgres, Redis, Meilisearch)
-
-```bash
-docker compose up -d --wait
-```
-
-### 3. Install Dependencies & Run Database Migrations
-
-```bash
 npm install
-npx prisma migrate deploy
-```
-
-### 4. Ingest Movies, Availability & Build Search Index
-
-Run the pilot ingestion (1,000 popular movies), fetch streaming availability for India, US, and UK, and index into Meilisearch:
-
-```bash
-npm run cli -- sync-movies --limit=1000
-npm run cli -- sync-availability --countries=IN,US,GB --limit=1000
-npm run cli -- reindex-search
-```
-
-### 5. Start the App (and Optional Background Worker)
-
-```bash
+docker compose up -d
+npx prisma generate
 npm run dev
 ```
 
-In a separate terminal, start the BullMQ worker for background syncs and daily TMDB changes:
+In a separate terminal, start the BullMQ worker if needed:
 
 ```bash
 npm run worker
 ```
 
-Open [http://localhost:3000](http://localhost:3000) and search for any movie (e.g., `Inception`).
+Available scripts in `package.json`:
 
----
+- `npm run dev` / `npm run build` / `npm run start` — Next.js dev, production build, and start
+- `npm run worker` — Start BullMQ worker (`tsx src/worker/index.ts`)
+- `npm run cli` — Run ingestion/admin CLI (`tsx src/cli/index.ts`)
+- `npm run lint` / `npm run typecheck` / `npm run format:check` — Quality checks
+- `npm test` — Run Vitest suite (`vitest run`)
 
-## CLI Commands
+## Environment Variables
 
-| Command | Description |
-| --- | --- |
-| `npm run cli -- sync-movies --limit=1000` | Discover & upsert popular TMDB movies idempotently |
-| `npm run cli -- sync-availability --countries=IN,US,GB --limit=1000` | Fetch & store regional streaming offers |
-| `npm run cli -- reindex-search` | Push all DB movies & regional availability into Meilisearch |
-| `npm run cli -- enqueue-bulk --pages=50` | Enqueue TMDB discover pages into BullMQ for background ingestion |
+See `.env.example` (`POSTGRES_*`, `DATABASE_URL`, `DIRECT_URL`, `REDIS_*`, `MEILI_*`, `TMDB_API_KEY`, `TMDB_READ_ACCESS_TOKEN`, `WATCHMODE_API_KEY`, `OMDB_API_KEY`, `NEXT_PUBLIC_APP_URL`, `DEFAULT_COUNTRY`, `LOG_LEVEL`).
 
----
+## Tests
 
-## Scripts
+```bash
+npm test
+```
 
-- `npm run typecheck` — strict TypeScript check (`tsc --noEmit`)
-- `npm run lint` — ESLint check
-- `npm test` — Vitest unit & integration tests
-- `npm run build` — production Next.js build
+## Folder Structure
 
----
+```text
+.
+├── prisma/             # Prisma schema
+├── src/
+│   ├── app/            # Next.js App Router pages and API routes (/api/health)
+│   ├── cli/            # CLI commands
+│   ├── lib/            # Redis, Meilisearch, and shared clients
+│   ├── providers/      # TMDB, Watchmode, and OMDb API clients
+│   └── worker/         # BullMQ background worker
+├── tests/              # Vitest test suite
+├── SUPABASE_SETUP.md   # Supabase setup notes
+├── docker-compose.yml  # Local Postgres, Redis, and Meilisearch
+└── .env.example        # Environment variable template
+```
 
-## Production Deployment (Vercel + Managed Services)
+## Contributing
 
-1. **Database**: Provision a managed PostgreSQL instance (e.g., Neon, Supabase, or RDS) and set `DATABASE_URL`. Run `npx prisma migrate deploy`.
-2. **Redis**: Provision a managed Redis instance (e.g., Upstash or Redis Cloud) and set `REDIS_URL`.
-3. **Meilisearch**: Provision Meilisearch Cloud (or self-host on Fly.io/Railway) and set `MEILI_URL` + `MEILI_MASTER_KEY`.
-4. **Web App (Vercel)**:
-   - Connect the repository to Vercel.
-   - Set all environment variables (`DATABASE_URL`, `REDIS_URL`, `MEILI_URL`, `MEILI_MASTER_KEY`, `TMDB_API_KEY`, `NEXT_PUBLIC_APP_URL`).
-5. **Background Worker**:
-   - Deploy `npm run worker` as a long-running process on Railway, Fly.io, or Render using the same environment variables so BullMQ repeatable cron jobs (`daily-tmdb-changes`, `popular-availability-refresh`, `longtail-availability-refresh`) run automatically.
-
----
-
-## Attribution & Legal
-
-- Movie metadata provided by [TMDB](https://www.themoviedb.org/).
-- Streaming availability data powered by [JustWatch](https://www.justwatch.com/).
-- Review [TMDB's Terms of Use](https://www.themoviedb.org/terms-of-use) before commercializing.
+1. Fork the repository and create a feature branch.
+2. Run `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` before opening a pull request.
